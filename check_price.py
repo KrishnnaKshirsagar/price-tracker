@@ -25,7 +25,7 @@ import re
 import sys
 import time
 from typing import Any
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse, urlunparse
 
 import requests
 
@@ -90,6 +90,12 @@ BLOCK_PHRASES: tuple[str, ...] = (
 # Regex matching INR prices like "₹199", "₹ 1,299.50", "Rs. 99", "INR 450".
 INR_PRICE_REGEX = re.compile(
     r"(?:₹|Rs\.?|INR)\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)"
+)
+
+# Standalone numeric price (used only inside explicit CSS price selectors where
+# the currency symbol may be rendered via SVG/CSS instead of text).
+PLAIN_NUMBER_REGEX = re.compile(
+    r"^\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*$"
 )
 
 # Priority order of JSON keys representing the actual selling price.
@@ -424,6 +430,37 @@ def parse_inr_price(text: str) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
+def parse_selector_price(text: str) -> float | None:
+    """Extract price from an explicit price selector (supports plain numbers like '107')."""
+    inr_val = parse_inr_price(text)
+    if inr_val is not None:
+        return inr_val
+    if not text:
+        return None
+    match = PLAIN_NUMBER_REGEX.match(text)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def resolve_scrape_url(product_url: str) -> str:
+    """Normalize mobile share links (instamart.in/item/<ID>) to SSR-capable /p/item-<ID>."""
+    parsed = urlparse(product_url)
+    host = parsed.netloc.lower()
+    if host in {"instamart.in", "www.instamart.in"}:
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        if len(segments) >= 2 and segments[0] == "item" and segments[1]:
+            item_id = segments[1]
+            return urlunparse(
+                ("https", "instamart.in", f"/p/item-{item_id}", "", "", "")
+            )
+    return product_url
+
+
 def extract_product_id_from_url(product_url: str) -> str | None:
     """Extract Swiggy Instamart item/product ID from URL path or query parameters."""
     parsed = urlparse(product_url)
@@ -611,6 +648,56 @@ def extract_price_from_json(
     return best
 
 
+def extract_price_from_html_state(
+    html_content: str, target_product_id: str | None = None
+) -> PriceResult | None:
+    """Extract product price from SSR window.___INITIAL_STATE___ or JSON-LD scripts."""
+    marker = "window.___INITIAL_STATE___"
+    idx = html_content.find(marker)
+    if idx != -1:
+        brace_idx = html_content.find("{", idx)
+        if brace_idx != -1:
+            try:
+                state_data, _ = json.JSONDecoder().raw_decode(html_content[brace_idx:])
+                if isinstance(state_data, dict):
+                    target_slice = state_data.get("productV2") or state_data
+                    extracted = extract_price_from_json(target_slice, target_product_id)
+                    if extracted is not None:
+                        extracted.source = "ssr_initial_state"
+                        return extracted
+            except json.JSONDecodeError:
+                pass
+
+    for match in re.finditer(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        html_content,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        try:
+            ld_data = json.loads(match.group(1).strip())
+        except json.JSONDecodeError:
+            continue
+        offers = ld_data.get("offers") if isinstance(ld_data, dict) else None
+        if isinstance(offers, dict):
+            price = parse_money_value(offers.get("price"))
+            if price is not None:
+                avail = str(offers.get("availability") or "").lower()
+                in_stock = "outofstock" not in avail
+                name = (
+                    ld_data.get("name").strip()
+                    if isinstance(ld_data.get("name"), str)
+                    else None
+                )
+                return PriceResult(
+                    price=price,
+                    in_stock=in_stock,
+                    source="json_ld",
+                    product_name=name,
+                )
+
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Block / OOS detection & DOM fallback
 # ---------------------------------------------------------------------------
@@ -724,7 +811,7 @@ def _extract_price_from_dom(page: Any) -> PriceResult | None:
                 )
                 if is_strikethrough:
                     continue
-                price = parse_inr_price(el.inner_text(timeout=2000))
+                price = parse_selector_price(el.inner_text(timeout=2000))
                 if price is not None:
                     return PriceResult(
                         price=price,
@@ -770,7 +857,8 @@ def _scrape_single_page(
     """Open a fresh page in the shared browser context and extract one product's price."""
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-    target_product_id = extract_product_id_from_url(product.url)
+    scrape_url = resolve_scrape_url(product.url)
+    target_product_id = extract_product_id_from_url(scrape_url)
     network_candidates: list[PriceResult] = []
     main_status: int | None = None
 
@@ -798,8 +886,11 @@ def _scrape_single_page(
     page.on("response", handle_response)
 
     try:
-        logger.info("Checking %s", product.name or product.url)
-        response = page.goto(product.url, wait_until="domcontentloaded", timeout=45000)
+        if scrape_url != product.url:
+            logger.info("Checking %s (normalized URL: %s)", product.name or product.url, scrape_url)
+        else:
+            logger.info("Checking %s", product.name or product.url)
+        response = page.goto(scrape_url, wait_until="domcontentloaded", timeout=45000)
         if response is not None:
             main_status = response.status
 
@@ -850,6 +941,19 @@ def _scrape_single_page(
             )
             return best_network
 
+        ssr_result = extract_price_from_html_state(html_content, target_product_id)
+        if ssr_result is not None:
+            if button_oos:
+                ssr_result.in_stock = False
+            logger.info(
+                "Extracted from %s (price=%s, in_stock=%s, name=%s)",
+                ssr_result.source,
+                ssr_result.price,
+                ssr_result.in_stock,
+                ssr_result.product_name,
+            )
+            return ssr_result
+
         if dom_oos:
             return PriceResult(
                 price=None,
@@ -869,6 +973,10 @@ def _scrape_single_page(
             return dom_result
 
         _save_failure_screenshot(page, screenshot_paths)
+        if "something's not right" in body_text.lower():
+            raise ScrapeError(
+                "Instamart returned an error page ('Oops Something's not right') — verify coordinates/URL."
+            )
         raise ScrapeError("Unable to extract product price from network JSON or DOM.")
 
     except PlaywrightTimeoutError as exc:
@@ -912,6 +1020,35 @@ def scrape_products(config: Config) -> list[tuple[ProductTarget, PriceResult | S
             extra_http_headers={"Accept-Language": "en-IN,en;q=0.9"},
         )
         context_stealth_ok = _apply_context_stealth(context)
+
+        # Pre-seed Instamart/Swiggy userLocation cookie so SSR resolves the configured
+        # delivery dark store immediately (browser geolocation alone isn't read by SSR).
+        user_location_cookie = quote(
+            json.dumps(
+                {
+                    "lat": config.latitude,
+                    "lng": config.longitude,
+                    "address": "Delivery Location",
+                },
+                separators=(",", ":"),
+            )
+        )
+        context.add_cookies(
+            [
+                {
+                    "name": "userLocation",
+                    "value": user_location_cookie,
+                    "domain": ".instamart.in",
+                    "path": "/",
+                },
+                {
+                    "name": "userLocation",
+                    "value": user_location_cookie,
+                    "domain": ".swiggy.com",
+                    "path": "/",
+                },
+            ]
+        )
 
         try:
             total = len(config.products)
