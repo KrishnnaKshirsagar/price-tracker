@@ -1,0 +1,76 @@
+name: Manage Tracked Products
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Action to perform"
+        required: true
+        type: choice
+        default: "add-or-update"
+        options:
+          - add-or-update
+          - remove
+      product_url:
+        description: "Full Swiggy Instamart product URL"
+        required: true
+        type: string
+      target_price:
+        description: "Target alert price in INR (required for add-or-update, e.g. 150)"
+        required: false
+        type: string
+        default: ""
+      product_name:
+        description: "Optional product label (e.g. Amul Gold Milk 1L)"
+        required: false
+        type: string
+        default: ""
+      run_check_now:
+        description: "Trigger an immediate price check after updating"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  update-products:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Update products.json
+        env:
+          ACTION: ${{ inputs.action }}
+          PRODUCT_URL: ${{ inputs.product_url }}
+          TARGET_PRICE: ${{ inputs.target_price }}
+          PRODUCT_NAME: ${{ inputs.product_name }}
+        run: python manage_products.py
+
+      - name: Commit and push products.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add products.json
+          if git diff --cached --quiet; then
+            echo "No changes to products.json; skipping commit."
+          else
+            git commit -m "Update tracked products via workflow_dispatch"
+            git push
+          fi
+
+      - name: Trigger immediate price check
+        if: inputs.run_check_now == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run price-tracker.yml --ref "${{ github.ref_name }}"

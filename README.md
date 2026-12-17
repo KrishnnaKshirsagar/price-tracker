@@ -46,35 +46,9 @@ Swiggy Instamart pricing and stock depend on your exact dark store / delivery co
 
 ---
 
-### 4. Configure Your Products & GitHub Secrets
+### 4. Configure GitHub Secrets & Tracked Products
 
-#### Choose how to list your products
-
-- **Option A — `products.json` in your private repo (easiest to edit!)**
-  Copy [products.example.json](products.example.json) to `products.json` and commit it in your private repository:
-  ```json
-  [
-    {
-      "name": "Amul Gold Milk 1L",
-      "url": "https://www.swiggy.com/instamart/item/ITEM_ID_1",
-      "target_price": 65
-    },
-    {
-      "name": "Whole Wheat Bread",
-      "url": "https://www.swiggy.com/instamart/item/ITEM_ID_2",
-      "target_price": 45
-    }
-  ]
-  ```
-  Whenever you want to add/remove items or adjust prices, just edit `products.json` directly on GitHub.
-
-- **Option B — Single `PRODUCTS_JSON` GitHub Secret**
-  Keep your product list out of git by pasting that same JSON array into a single `PRODUCTS_JSON` repository secret. (`PRODUCTS_JSON` takes priority over `products.json` if both exist.)
-
-- **Option C — Single product fallback**
-  Set `PRODUCT_URL` and `TARGET_PRICE` secrets if you only want to track one item.
-
-#### Add GitHub Actions Secrets
+#### Step 4a: Add your base GitHub Actions Secrets
 
 In your private GitHub repository, go to **Settings -> Secrets and variables -> Actions -> New repository secret** and add:
 
@@ -83,9 +57,29 @@ In your private GitHub repository, go to **Settings -> Secrets and variables -> 
 | `NTFY_TOPIC` | Yes | `instamart-watch-7k9p2m-x4q8` | Secret ntfy.sh topic name |
 | `LATITUDE` | Yes | `12.9716` | Delivery latitude from Google Maps |
 | `LONGITUDE` | Yes | `77.5946` | Delivery longitude from Google Maps |
-| `PRODUCTS_JSON` | If not using `products.json` | `[{"name":"Milk","url":"https://...","target_price":65}]` | JSON array of products & target prices |
-| `PRODUCT_URL` / `TARGET_PRICE` | Only for Option C | `https://...` / `150` | Single-product fallback |
 | `NOTIFY_ON_ERROR` | No | `false` | Set to `true` to receive an ntfy alert after consecutive failed runs |
+
+#### Step 4b: Enable workflow write permissions (needed for the Add Product Action)
+
+Go to **Settings -> Actions -> General -> Workflow permissions**, select **Read and write permissions**, and click **Save**. This lets the **Manage Tracked Products** workflow commit `products.json` updates and trigger an immediate price check.
+
+#### Step 4c: Add products & target prices (easiest: GitHub Actions UI form!)
+
+- **Option A — Use the "Manage Tracked Products" GitHub Action (Recommended)**
+  1. Open the **Actions** tab -> **Manage Tracked Products** -> **Run workflow**.
+  2. Fill in:
+     - **Action**: `add-or-update` (or `remove`)
+     - **Product URL**: full Swiggy Instamart link
+     - **Target price**: amount in INR (`₹`), e.g. `150`
+     - **Product label** *(optional)*: e.g. `Amul Gold Milk 1L`
+     - **Trigger an immediate price check**: checked (`true`)
+  3. Click **Run workflow**. It creates/updates `products.json`, commits it, and triggers `Swiggy Instamart Price Tracker` right away—and the hourly cron checks all entries in `products.json`.
+
+- **Option B — Edit `products.json` directly**
+  Copy [products.example.json](products.example.json) to `products.json` in your private repo and edit the JSON list anytime.
+
+- **Option C — Store everything in a `PRODUCTS_JSON` secret (or `PRODUCT_URL` + `TARGET_PRICE`)**
+  If you prefer keeping URLs out of `products.json`, add a `PRODUCTS_JSON` secret (e.g. `[{"name":"Milk","url":"https://...","target_price":65}]`). (`PRODUCTS_JSON` overrides `products.json` if set.)
 
 ---
 
