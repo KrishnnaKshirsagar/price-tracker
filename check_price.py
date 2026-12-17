@@ -174,6 +174,7 @@ class Config:
     longitude: float
     notify_on_error: bool = False
     error_notify_threshold: int = 2
+    proxy_url: str | None = None
     state_file: Path = Path("state/last_price.json")
     debug_dir: Path = Path("debug")
 
@@ -401,6 +402,13 @@ def load_config() -> Config:
         except ValueError as exc:
             errors.append(f"ERROR_NOTIFY_THRESHOLD must be an integer >= 1 ({exc}).")
 
+    if not errors and not (6.0 <= latitude <= 38.0 and 68.0 <= longitude <= 98.0):
+        logger.warning(
+            "LATITUDE/LONGITUDE appear to be outside India (or swapped: in India LATITUDE is ~6-38 and LONGITUDE is ~68-98)."
+        )
+
+    proxy_url = os.environ.get("PROXY_URL", "").strip() or None
+
     if errors:
         raise ConfigError("Invalid configuration:\n  - " + "\n  - ".join(errors))
 
@@ -411,6 +419,7 @@ def load_config() -> Config:
         longitude=longitude,
         notify_on_error=notify_on_error,
         error_notify_threshold=error_notify_threshold,
+        proxy_url=proxy_url,
     )
 
 
@@ -674,12 +683,17 @@ def extract_price_from_html_state(
                 state_data, _ = json.JSONDecoder().raw_decode(html_content[brace_idx:])
                 if isinstance(state_data, dict):
                     store_id = (state_data.get("storeDetailsV2") or {}).get("storeId")
-                    loc_addr = (state_data.get("userLocation") or {}).get("address")
-                    if store_id or loc_addr:
+                    user_loc = state_data.get("userLocation") or {}
+                    loc_addr = user_loc.get("address")
+                    loc_src = user_loc.get("originalLocationSource")
+                    ssr_err = (state_data.get("instamart") or {}).get("ssrErrorState")
+                    if store_id is not None or loc_addr or ssr_err:
                         logger.info(
-                            "Instamart store context: storeId=%s, area=%s",
+                            "Instamart store context: storeId=%s, area=%s, source=%s, ssrErrorState=%s",
                             store_id,
                             loc_addr,
+                            loc_src,
+                            ssr_err,
                         )
                     target_slice = state_data.get("productV2") or state_data
                     extracted = extract_price_from_json(target_slice, target_product_id)
@@ -906,13 +920,24 @@ def _scrape_single_page(
 
     def handle_response(response: Any) -> None:
         try:
+            url_lower = response.url.lower()
+            if "swiggy" not in url_lower and "instamart" not in url_lower:
+                return
             if response.status != 200:
+                if (response.status >= 400 or response.status == 202) and not any(
+                    url_lower.endswith(ext)
+                    for ext in (".js", ".css", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".woff2")
+                ):
+                    waf = response.headers.get("x-amzn-waf-action", "")
+                    logger.warning(
+                        "Instamart non-200 response: status=%s waf=%s url=%s",
+                        response.status,
+                        waf or "-",
+                        response.url.split("?")[0],
+                    )
                 return
             content_type = response.headers.get("content-type", "").lower()
             if "application/json" not in content_type:
-                return
-            url_lower = response.url.lower()
-            if "swiggy" not in url_lower and "instamart" not in url_lower:
                 return
             payload = response.json()
             extracted = extract_price_from_json(payload, active_target_id)
@@ -1084,19 +1109,22 @@ def scrape_products(config: Config) -> list[tuple[ProductTarget, PriceResult | S
                 "--no-sandbox",
             ],
         )
-        context = browser.new_context(
-            user_agent=USER_AGENT,
-            viewport=VIEWPORT,
-            locale="en-IN",
-            timezone_id="Asia/Kolkata",
-            geolocation={
+        context_kwargs: dict[str, Any] = {
+            "user_agent": USER_AGENT,
+            "viewport": VIEWPORT,
+            "locale": "en-IN",
+            "timezone_id": "Asia/Kolkata",
+            "geolocation": {
                 "latitude": config.latitude,
                 "longitude": config.longitude,
                 "accuracy": 20,
             },
-            permissions=["geolocation"],
-            extra_http_headers={"Accept-Language": "en-IN,en;q=0.9"},
-        )
+            "permissions": ["geolocation"],
+            "extra_http_headers": {"Accept-Language": "en-IN,en;q=0.9"},
+        }
+        if config.proxy_url:
+            context_kwargs["proxy"] = {"server": config.proxy_url}
+        context = browser.new_context(**context_kwargs)
         context_stealth_ok = _apply_context_stealth(context)
 
         # Pre-seed Instamart/Swiggy userLocation cookie so SSR resolves the configured

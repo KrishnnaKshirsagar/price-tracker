@@ -51,6 +51,7 @@ jobs:
           LATITUDE: ${{ secrets.LATITUDE }}
           LONGITUDE: ${{ secrets.LONGITUDE }}
           NOTIFY_ON_ERROR: ${{ secrets.NOTIFY_ON_ERROR }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
         run: python check_price.py
 
       - name: Check if state file exists
