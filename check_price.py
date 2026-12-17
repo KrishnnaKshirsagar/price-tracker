@@ -25,7 +25,7 @@ import re
 import sys
 import time
 from typing import Any
-from urllib.parse import parse_qs, quote, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import requests
 
@@ -100,6 +100,10 @@ PLAIN_NUMBER_REGEX = re.compile(
 
 # Priority order of JSON keys representing the actual selling price.
 JSON_PRICE_KEYS: tuple[str, ...] = (
+    "sale_price",
+    "salePrice",
+    "maxSaverPrice",
+    "flashSalePriceDetails",
     "offer_price_in_paise",
     "offerPriceInPaise",
     "offer_price",
@@ -447,18 +451,23 @@ def parse_selector_price(text: str) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def resolve_scrape_url(product_url: str) -> str:
-    """Normalize mobile share links (instamart.in/item/<ID>) to SSR-capable /p/item-<ID>."""
+def candidate_urls_for_product(product_url: str) -> list[str]:
+    """Return ordered URLs to try: exact user URL first, then Instamart /p/ & /item/ fallbacks."""
+    candidates: list[str] = [product_url]
     parsed = urlparse(product_url)
     host = parsed.netloc.lower()
-    if host in {"instamart.in", "www.instamart.in"}:
-        segments = [seg for seg in parsed.path.split("/") if seg]
-        if len(segments) >= 2 and segments[0] == "item" and segments[1]:
-            item_id = segments[1]
-            return urlunparse(
-                ("https", "instamart.in", f"/p/item-{item_id}", "", "", "")
-            )
-    return product_url
+    item_id = extract_product_id_from_url(product_url)
+    if item_id and (
+        host in {"instamart.in", "www.instamart.in"}
+        or ("swiggy.com" in host and "/instamart" in parsed.path.lower())
+    ):
+        for fallback in (
+            f"https://instamart.in/p/item-{item_id}",
+            f"https://instamart.in/item/{item_id}",
+        ):
+            if fallback not in candidates:
+                candidates.append(fallback)
+    return candidates
 
 
 def extract_product_id_from_url(product_url: str) -> str | None:
@@ -576,6 +585,7 @@ def extract_price_from_json(
         obj: Any,
         inside_matched: bool = False,
         inherited_name: str | None = None,
+        inherited_in_stock: bool | None = None,
         depth: int = 0,
     ) -> None:
         if depth > 14:
@@ -586,6 +596,7 @@ def extract_price_from_json(
                     item,
                     inside_matched=inside_matched,
                     inherited_name=inherited_name,
+                    inherited_in_stock=inherited_in_stock,
                     depth=depth + 1,
                 )
             return
@@ -599,10 +610,11 @@ def extract_price_from_json(
         node_matched = inside_matched or node_direct_match
 
         price = _extract_node_price(obj)
-        stock = _extract_stock_status(obj)
+        raw_stock = _extract_stock_status(obj)
+        effective_stock = raw_stock if raw_stock is not None else inherited_in_stock
         name = _extract_node_name(obj) or inherited_name
 
-        if price is not None or stock is False:
+        if price is not None or effective_stock is False:
             if node_direct_match:
                 score = 3
             elif node_matched:
@@ -618,7 +630,7 @@ def extract_price_from_json(
                         score,
                         PriceResult(
                             price=price,
-                            in_stock=True if stock is None else stock,
+                            in_stock=True if effective_stock is None else effective_stock,
                             source="network_json",
                             product_name=name,
                         ),
@@ -631,6 +643,7 @@ def extract_price_from_json(
                     value,
                     inside_matched=node_matched,
                     inherited_name=name,
+                    inherited_in_stock=effective_stock,
                     depth=depth + 1,
                 )
 
@@ -660,6 +673,14 @@ def extract_price_from_html_state(
             try:
                 state_data, _ = json.JSONDecoder().raw_decode(html_content[brace_idx:])
                 if isinstance(state_data, dict):
+                    store_id = (state_data.get("storeDetailsV2") or {}).get("storeId")
+                    loc_addr = (state_data.get("userLocation") or {}).get("address")
+                    if store_id or loc_addr:
+                        logger.info(
+                            "Instamart store context: storeId=%s, area=%s",
+                            store_id,
+                            loc_addr,
+                        )
                     target_slice = state_data.get("productV2") or state_data
                     extracted = extract_price_from_json(target_slice, target_product_id)
                     if extracted is not None:
@@ -704,11 +725,23 @@ def extract_price_from_html_state(
 
 
 def detect_block_reason(
-    status_code: int | None, title: str, body_text: str, html_content: str
+    status_code: int | None,
+    title: str,
+    body_text: str,
+    html_content: str,
+    headers: dict[str, str] | None = None,
 ) -> str | None:
-    """Return a descriptive block reason if CAPTCHA, Cloudflare, or 403 is detected."""
+    """Return a descriptive block reason if WAF, CAPTCHA, Cloudflare, or 403 is detected."""
+    if headers:
+        waf_action = headers.get("x-amzn-waf-action", "").strip()
+        if waf_action:
+            return f"AWS WAF action detected: '{waf_action}'"
+
     if status_code in {403, 429, 503}:
         return f"HTTP {status_code} response received"
+
+    if status_code == 202 and len(body_text.strip()) < 50:
+        return "HTTP 202 challenge/empty response received"
 
     combined = f"{title}\n{body_text[:4000]}".lower()
     for phrase in BLOCK_PHRASES:
@@ -811,7 +844,11 @@ def _extract_price_from_dom(page: Any) -> PriceResult | None:
                 )
                 if is_strikethrough:
                     continue
-                price = parse_selector_price(el.inner_text(timeout=2000))
+                raw_text = el.inner_text(timeout=2000)
+                price = parse_selector_price(raw_text)
+                if price is None:
+                    aria_val = el.get_attribute("aria-label") or ""
+                    price = parse_selector_price(aria_val)
                 if price is not None:
                     return PriceResult(
                         price=price,
@@ -854,17 +891,18 @@ def _scrape_single_page(
     use_page_stealth: bool,
     screenshot_paths: list[Path],
 ) -> PriceResult:
-    """Open a fresh page in the shared browser context and extract one product's price."""
+    """Open a fresh page in the shared context and try candidate URLs until price resolves."""
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-    scrape_url = resolve_scrape_url(product.url)
-    target_product_id = extract_product_id_from_url(scrape_url)
-    network_candidates: list[PriceResult] = []
-    main_status: int | None = None
+    candidates = candidate_urls_for_product(product.url)
+    last_error = "Unable to extract product price from network JSON or DOM."
 
     page = context.new_page()
     if use_page_stealth:
         _apply_page_stealth_fallback(page)
+
+    network_candidates: list[PriceResult] = []
+    active_target_id: str | None = extract_product_id_from_url(product.url)
 
     def handle_response(response: Any) -> None:
         try:
@@ -877,7 +915,7 @@ def _scrape_single_page(
             if "swiggy" not in url_lower and "instamart" not in url_lower:
                 return
             payload = response.json()
-            extracted = extract_price_from_json(payload, target_product_id)
+            extracted = extract_price_from_json(payload, active_target_id)
             if extracted is not None:
                 network_candidates.append(extracted)
         except Exception:  # noqa: BLE001
@@ -886,102 +924,142 @@ def _scrape_single_page(
     page.on("response", handle_response)
 
     try:
-        if scrape_url != product.url:
-            logger.info("Checking %s (normalized URL: %s)", product.name or product.url, scrape_url)
-        else:
-            logger.info("Checking %s", product.name or product.url)
-        response = page.goto(scrape_url, wait_until="domcontentloaded", timeout=45000)
-        if response is not None:
-            main_status = response.status
+        for attempt_idx, attempt_url in enumerate(candidates, start=1):
+            network_candidates.clear()
+            active_target_id = extract_product_id_from_url(attempt_url)
+            main_status: int | None = None
+            main_headers: dict[str, str] = {}
 
-        try:
-            page.wait_for_load_state("networkidle", timeout=15000)
-        except PlaywrightTimeoutError:
-            logger.debug("Network did not go fully idle within 15s; continuing.")
-        page.wait_for_timeout(1500)
+            if attempt_idx == 1:
+                logger.info("Checking %s", product.name or attempt_url)
+            else:
+                logger.info(
+                    "Retrying %s with fallback URL (%d/%d): %s",
+                    product.name or product.url,
+                    attempt_idx,
+                    len(candidates),
+                    attempt_url,
+                )
 
-        title = page.title()
-        body_text = page.inner_text("body") if page.locator("body").count() > 0 else ""
-        html_content = page.content()
+            try:
+                response = page.goto(attempt_url, wait_until="domcontentloaded", timeout=45000)
+                if response is not None:
+                    main_status = response.status
+                    main_headers = {k.lower(): v for k, v in response.headers.items()}
 
-        block_reason = detect_block_reason(main_status, title, body_text, html_content)
-        if block_reason:
-            _save_failure_screenshot(page, screenshot_paths)
-            raise ScrapeError(f"Blocked while loading page: {block_reason}")
+                try:
+                    page.wait_for_load_state("networkidle", timeout=15000)
+                except PlaywrightTimeoutError:
+                    logger.debug("Network did not go fully idle within 15s; continuing.")
+                page.wait_for_timeout(1500)
 
-        button_texts: list[str] = []
-        try:
-            button_texts = page.locator("main button").all_inner_texts()
-        except Exception:  # noqa: BLE001
-            pass
+                title = page.title()
+                body_text = page.inner_text("body") if page.locator("body").count() > 0 else ""
+                html_content = page.content()
 
-        main_top_text = body_text
-        try:
-            if page.locator("main").count() > 0:
-                main_top_text = page.locator("main").first.inner_text(timeout=2000)
-        except Exception:  # noqa: BLE001
-            pass
+                block_reason = detect_block_reason(
+                    main_status, title, body_text, html_content, main_headers
+                )
+                if block_reason:
+                    last_error = f"Blocked while loading {attempt_url}: {block_reason}"
+                    if attempt_idx < len(candidates):
+                        logger.warning("%s — trying next fallback URL.", last_error)
+                        continue
+                    _save_failure_screenshot(page, screenshot_paths)
+                    raise ScrapeError(last_error)
 
-        dom_oos = detect_out_of_stock(main_top_text, button_texts)
-        button_oos = detect_out_of_stock("", button_texts)
+                button_texts: list[str] = []
+                try:
+                    button_texts = page.locator("main button").all_inner_texts()
+                except Exception:  # noqa: BLE001
+                    pass
 
-        if network_candidates:
-            network_candidates.sort(
-                key=lambda r: (r.price is not None, r.in_stock),
-                reverse=True,
-            )
-            best_network = network_candidates[0]
-            if button_oos:
-                best_network.in_stock = False
-            logger.info(
-                "Extracted from network JSON (price=%s, in_stock=%s, name=%s)",
-                best_network.price,
-                best_network.in_stock,
-                best_network.product_name,
-            )
-            return best_network
+                main_top_text = body_text
+                try:
+                    if page.locator("main").count() > 0:
+                        main_top_text = page.locator("main").first.inner_text(timeout=2000)
+                except Exception:  # noqa: BLE001
+                    pass
 
-        ssr_result = extract_price_from_html_state(html_content, target_product_id)
-        if ssr_result is not None:
-            if button_oos:
-                ssr_result.in_stock = False
-            logger.info(
-                "Extracted from %s (price=%s, in_stock=%s, name=%s)",
-                ssr_result.source,
-                ssr_result.price,
-                ssr_result.in_stock,
-                ssr_result.product_name,
-            )
-            return ssr_result
+                dom_oos = detect_out_of_stock(main_top_text, button_texts)
+                button_oos = detect_out_of_stock("", button_texts)
 
-        if dom_oos:
-            return PriceResult(
-                price=None,
-                in_stock=False,
-                source="dom_oos",
-                product_name=_extract_dom_product_name(page),
-            )
+                if network_candidates:
+                    network_candidates.sort(
+                        key=lambda r: (r.price is not None, r.in_stock),
+                        reverse=True,
+                    )
+                    best_network = network_candidates[0]
+                    if button_oos:
+                        best_network.in_stock = False
+                    logger.info(
+                        "Extracted from network JSON (price=%s, in_stock=%s, name=%s)",
+                        best_network.price,
+                        best_network.in_stock,
+                        best_network.product_name,
+                    )
+                    return best_network
 
-        dom_result = _extract_price_from_dom(page)
-        if dom_result is not None:
-            logger.info(
-                "Extracted via %s (price=%s, name=%s)",
-                dom_result.source,
-                dom_result.price,
-                dom_result.product_name,
-            )
-            return dom_result
+                ssr_result = extract_price_from_html_state(html_content, active_target_id)
+                if ssr_result is not None:
+                    if button_oos:
+                        ssr_result.in_stock = False
+                    logger.info(
+                        "Extracted from %s (price=%s, in_stock=%s, name=%s)",
+                        ssr_result.source,
+                        ssr_result.price,
+                        ssr_result.in_stock,
+                        ssr_result.product_name,
+                    )
+                    return ssr_result
+
+                if dom_oos:
+                    return PriceResult(
+                        price=None,
+                        in_stock=False,
+                        source="dom_oos",
+                        product_name=_extract_dom_product_name(page),
+                    )
+
+                dom_result = _extract_price_from_dom(page)
+                if dom_result is not None:
+                    logger.info(
+                        "Extracted via %s (price=%s, name=%s)",
+                        dom_result.source,
+                        dom_result.price,
+                        dom_result.product_name,
+                    )
+                    return dom_result
+
+                snippet = " ".join(body_text.split())[:180]
+                if "something's not right" in body_text.lower():
+                    last_error = (
+                        f"Instamart returned 'Oops Something's not right' at {attempt_url} "
+                        f"(status={main_status}, title='{title}')"
+                    )
+                else:
+                    last_error = (
+                        f"Unable to extract price at {attempt_url} "
+                        f"(status={main_status}, title='{title}', snippet='{snippet}')"
+                    )
+
+                if attempt_idx < len(candidates):
+                    logger.warning("%s — trying next fallback URL.", last_error)
+                    continue
+
+                _save_failure_screenshot(page, screenshot_paths)
+                raise ScrapeError(last_error)
+
+            except PlaywrightTimeoutError as exc:
+                last_error = f"Timed out loading {attempt_url}: {exc}"
+                if attempt_idx < len(candidates):
+                    logger.warning("%s — trying next fallback URL.", last_error)
+                    continue
+                _save_failure_screenshot(page, screenshot_paths)
+                raise ScrapeError(last_error) from exc
 
         _save_failure_screenshot(page, screenshot_paths)
-        if "something's not right" in body_text.lower():
-            raise ScrapeError(
-                "Instamart returned an error page ('Oops Something's not right') — verify coordinates/URL."
-            )
-        raise ScrapeError("Unable to extract product price from network JSON or DOM.")
-
-    except PlaywrightTimeoutError as exc:
-        _save_failure_screenshot(page, screenshot_paths)
-        raise ScrapeError(f"Timed out loading product page: {exc}") from exc
+        raise ScrapeError(last_error)
     except ScrapeError:
         raise
     except Exception as exc:
