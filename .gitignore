@@ -1,0 +1,16 @@
+# Environment secrets
+.env
+
+# Runtime artifacts & cached state
+debug/
+state/
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# OS files
+.DS_Store
