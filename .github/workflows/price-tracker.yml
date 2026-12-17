@@ -12,7 +12,7 @@ permissions:
 jobs:
   track-price:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -42,8 +42,9 @@ jobs:
           restore-keys: |
             price-state-
 
-      - name: Check Swiggy Instamart product price
+      - name: Check Swiggy Instamart product prices
         env:
+          PRODUCTS_JSON: ${{ secrets.PRODUCTS_JSON }}
           PRODUCT_URL: ${{ secrets.PRODUCT_URL }}
           TARGET_PRICE: ${{ secrets.TARGET_PRICE }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
@@ -67,11 +68,11 @@ jobs:
           path: state/last_price.json
           key: price-state-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Upload failure debug screenshot
+      - name: Upload failure debug screenshots
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: debug-failure-screenshot
-          path: debug/failure.png
+          name: debug-failure-screenshots
+          path: debug/
           retention-days: 7
           if-no-files-found: ignore

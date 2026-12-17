@@ -1,14 +1,15 @@
 # Swiggy Instamart Price Tracker
 
-Automated hourly price tracker for Swiggy Instamart products powered by **Python 3.11+**, **Playwright (Chromium)**, **GitHub Actions**, and **ntfy.sh** push notifications.
+Automated hourly multi-product price tracker for Swiggy Instamart powered by **Python 3.11+**, **Playwright (Chromium)**, **GitHub Actions**, and **ntfy.sh** push notifications.
 
 ## Features
 
+- **Multi-product tracking in one run**: Monitor as many Swiggy Instamart URLs as you want (via `products.json` or a single `PRODUCTS_JSON` secret), reusing one headless browser session with per-product alert deduplication.
 - **Layered price extraction**: Intercepts Swiggy Instamart JSON API responses first, with a DOM selector and `₹` regex fallback.
 - **Location-aware**: Grants browser geolocation (`LATITUDE`/`LONGITUDE`) with `en-IN` locale and `Asia/Kolkata` timezone so store-specific pricing and availability match your delivery address.
-- **Anti-spam deduplication**: Persists `state/last_price.json` across hourly GitHub Actions runs using `actions/cache/restore@v4` and `actions/cache/save@v4` (no noisy git commits).
-- **Failure diagnostics**: Saves `debug/failure.png` on blocks, CAPTCHAs, timeouts, or selector changes and uploads it as a 7-day workflow artifact.
-- **Out-of-stock safe**: Logs unavailable items clearly and exits cleanly (`0`) without spamming failure alerts.
+- **Anti-spam deduplication**: Persists per-product prices in `state/last_price.json` across hourly GitHub Actions runs using `actions/cache/restore@v4` and `actions/cache/save@v4` (no noisy git commits).
+- **Failure diagnostics**: Saves screenshots in `debug/` (`failure.png` / `failure_<n>.png`) on blocks, CAPTCHAs, timeouts, or selector changes and uploads them as a 7-day workflow artifact.
+- **Out-of-stock safe**: Logs unavailable items clearly and continues checking the rest of your list without spamming failure alerts.
 
 ---
 
@@ -16,9 +17,9 @@ Automated hourly price tracker for Swiggy Instamart products powered by **Python
 
 ### 1. Keep Your Repository Private
 
-Create this repository as **Private** on GitHub:
-- **Privacy**: Keeps workflow logs, debug screenshots, and any accidentally committed test data private.
-- **Uninterrupted cron schedule**: GitHub automatically disables scheduled workflows on **public** repositories after 60 days without repository commits; **private** repositories are exempt from this auto-disable rule. *(Note: GitHub Free accounts include 2,000 Actions minutes/month for private repositories—an hourly ~1-minute run uses ~730 minutes/month.)*
+Create/keep this repository as **Private** on GitHub:
+- **Privacy**: Protects your `products.json`, workflow logs, and debug screenshots.
+- **Uninterrupted cron schedule**: GitHub automatically disables scheduled workflows on **public** repositories after 60 days without repository commits; **private** repositories are exempt from this auto-disable rule. *(Note: GitHub Free accounts include 2,000 Actions minutes/month for private repositories—checking ~5-10 products hourly takes ~1-2 minutes/hour.)*
 
 ---
 
@@ -45,24 +46,50 @@ Swiggy Instamart pricing and stock depend on your exact dark store / delivery co
 
 ---
 
-### 4. Add GitHub Actions Secrets
+### 4. Configure Your Products & GitHub Secrets
+
+#### Choose how to list your products
+
+- **Option A — `products.json` in your private repo (easiest to edit!)**
+  Copy [products.example.json](products.example.json) to `products.json` and commit it in your private repository:
+  ```json
+  [
+    {
+      "name": "Amul Gold Milk 1L",
+      "url": "https://www.swiggy.com/instamart/item/ITEM_ID_1",
+      "target_price": 65
+    },
+    {
+      "name": "Whole Wheat Bread",
+      "url": "https://www.swiggy.com/instamart/item/ITEM_ID_2",
+      "target_price": 45
+    }
+  ]
+  ```
+  Whenever you want to add/remove items or adjust prices, just edit `products.json` directly on GitHub.
+
+- **Option B — Single `PRODUCTS_JSON` GitHub Secret**
+  Keep your product list out of git by pasting that same JSON array into a single `PRODUCTS_JSON` repository secret. (`PRODUCTS_JSON` takes priority over `products.json` if both exist.)
+
+- **Option C — Single product fallback**
+  Set `PRODUCT_URL` and `TARGET_PRICE` secrets if you only want to track one item.
+
+#### Add GitHub Actions Secrets
 
 In your private GitHub repository, go to **Settings -> Secrets and variables -> Actions -> New repository secret** and add:
 
 | Secret Name | Required | Example Value | Description |
 | --- | --- | --- | --- |
-| `PRODUCT_URL` | Yes | `https://www.swiggy.com/instamart/item/...` | Full Swiggy Instamart product page URL |
-| `TARGET_PRICE` | Yes | `150` | Threshold in INR (`₹`); alerts when `price <= TARGET_PRICE` |
 | `NTFY_TOPIC` | Yes | `instamart-watch-7k9p2m-x4q8` | Secret ntfy.sh topic name |
 | `LATITUDE` | Yes | `12.9716` | Delivery latitude from Google Maps |
 | `LONGITUDE` | Yes | `77.5946` | Delivery longitude from Google Maps |
-| `NOTIFY_ON_ERROR` | No | `false` | Set to `true` to receive an ntfy alert after consecutive scraping failures |
+| `PRODUCTS_JSON` | If not using `products.json` | `[{"name":"Milk","url":"https://...","target_price":65}]` | JSON array of products & target prices |
+| `PRODUCT_URL` / `TARGET_PRICE` | Only for Option C | `https://...` / `150` | Single-product fallback |
+| `NOTIFY_ON_ERROR` | No | `false` | Set to `true` to receive an ntfy alert after consecutive failed runs |
 
 ---
 
 ### 5. Run Locally Before Pushing
-
-Test your configuration and selectors on your machine first:
 
 ```bash
 python3.11 -m venv .venv
@@ -71,20 +98,20 @@ pip install -r requirements.txt
 playwright install chromium
 
 cp .env.example .env
-# Edit .env with your PRODUCT_URL, TARGET_PRICE, NTFY_TOPIC, LATITUDE, and LONGITUDE
+# Edit .env (or create products.json from products.example.json)
 
 python check_price.py
 ```
 
-If `check_price.py` fails to find the price, inspect `debug/failure.png` and update `PRICE_SELECTORS` at the top of `check_price.py`.
+If `check_price.py` fails to find a price, inspect `debug/failure.png` and update `PRICE_SELECTORS` at the top of `check_price.py`.
 
 ---
 
 ### 6. Trigger Your First Manual Run & Inspect Artifacts
 
-1. Push the repository to GitHub (make sure `.env`, `debug/`, and `state/` are untracked via `.gitignore`).
+1. Push changes to GitHub (`.env`, `debug/`, and `state/` are ignored via `.gitignore`).
 2. Open the **Actions** tab -> **Swiggy Instamart Price Tracker**.
 3. Click **Run workflow** (`workflow_dispatch`) -> **Run workflow**.
-4. Watch the run logs:
+4. Inspect the run logs:
    - On success, `state/last_price.json` is cached for future hourly runs (`0 * * * *`).
-   - On failure (e.g., Cloudflare/CAPTCHA block or selector change), download the **`debug-failure-screenshot`** artifact from the workflow summary to inspect `debug/failure.png`.
+   - On failure, download the **`debug-failure-screenshots`** artifact from the workflow summary to inspect `debug/`.

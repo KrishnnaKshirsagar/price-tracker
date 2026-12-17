@@ -1,11 +1,14 @@
-"""Swiggy Instamart hourly price tracker with Playwright stealth and ntfy.sh alerts.
+"""Swiggy Instamart hourly multi-product price tracker using Playwright and ntfy.sh.
 
-Reads configuration from environment variables (or a local .env file if present),
-fetches the product page using headless Chromium configured with Indian locale,
-timezone, and delivery geolocation, extracts the current selling price via a
-layered strategy (network JSON interception -> DOM selector/regex fallback),
-deduplicates alerts using a local JSON state file, and sends push notifications
-via ntfy.sh when the price drops at or below TARGET_PRICE.
+Supports tracking one or many products configured via:
+  1. PRODUCTS_JSON environment variable / GitHub Secret (JSON array)
+  2. products.json file (or path in PRODUCTS_FILE env var)
+  3. Single-product PRODUCT_URL + TARGET_PRICE environment variables
+
+Launches headless Chromium once per run with Indian locale, timezone, and
+delivery geolocation, extracts prices via a layered strategy (network JSON
+interception -> DOM selector/regex fallback), deduplicates alerts per product
+in state/last_price.json, and sends ntfy.sh notifications on price drops.
 """
 
 from __future__ import annotations
@@ -17,8 +20,10 @@ import logging
 import math
 import os
 from pathlib import Path
+import random
 import re
 import sys
+import time
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -133,7 +138,7 @@ JSON_NAME_KEYS: tuple[str, ...] = (
 
 
 class ConfigError(ValueError):
-    """Raised when required environment variables are missing or invalid."""
+    """Raised when required environment variables or product lists are invalid."""
 
 
 class ScrapeError(RuntimeError):
@@ -141,18 +146,26 @@ class ScrapeError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class Config:
-    """Validated runtime configuration loaded from environment variables."""
+class ProductTarget:
+    """Single product URL and target INR price threshold to monitor."""
 
-    product_url: str
+    url: str
     target_price: float
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class Config:
+    """Validated runtime configuration loaded from environment/files."""
+
+    products: tuple[ProductTarget, ...]
     ntfy_topic: str
     latitude: float
     longitude: float
     notify_on_error: bool = False
     error_notify_threshold: int = 2
     state_file: Path = Path("state/last_price.json")
-    debug_screenshot_path: Path = Path("debug/failure.png")
+    debug_dir: Path = Path("debug")
 
 
 @dataclass
@@ -201,17 +214,17 @@ def _parse_bool(raw: str | None, default: bool = False) -> bool:
 
 def _parse_float(
     name: str,
-    raw: str | None,
+    raw: Any,
     *,
     min_val: float | None = None,
     max_val: float | None = None,
     strictly_positive: bool = False,
 ) -> float:
-    if raw is None or raw.strip() == "":
+    if raw is None or (isinstance(raw, str) and raw.strip() == "") or isinstance(raw, bool):
         raise ValueError(f"{name} is required.")
     try:
-        val = float(raw.strip())
-    except ValueError as exc:
+        val = float(raw.strip() if isinstance(raw, str) else raw)
+    except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a valid number, got '{raw}'.") from exc
     if not math.isfinite(val):
         raise ValueError(f"{name} must be a finite number.")
@@ -224,19 +237,119 @@ def _parse_float(
     return val
 
 
+def _validate_http_url(name: str, raw_url: Any) -> str:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"{name} is required.")
+    url = raw_url.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"{name} must be a valid http(s) URL, got '{url}'.")
+    return url
+
+
+def _parse_products_payload(raw_data: Any, source_label: str) -> list[ProductTarget]:
+    if not isinstance(raw_data, list) or not raw_data:
+        raise ValueError(f"{source_label} must be a non-empty JSON array of products.")
+
+    targets: list[ProductTarget] = []
+    seen_urls: set[str] = set()
+    item_errors: list[str] = []
+
+    for idx, entry in enumerate(raw_data):
+        prefix = f"{source_label}[{idx}]"
+        if not isinstance(entry, dict):
+            item_errors.append(f"{prefix} must be a JSON object.")
+            continue
+
+        raw_url = entry.get("url") if "url" in entry else entry.get("product_url")
+        raw_target = (
+            entry.get("target_price")
+            if "target_price" in entry
+            else entry.get("target")
+        )
+        raw_name = entry.get("name")
+
+        try:
+            url = _validate_http_url(f"{prefix}.url", raw_url)
+        except ValueError as exc:
+            item_errors.append(str(exc))
+            continue
+
+        if url in seen_urls:
+            item_errors.append(f"{prefix}.url duplicates an earlier product URL: {url}")
+            continue
+
+        try:
+            target_price = _parse_float(
+                f"{prefix}.target_price", raw_target, strictly_positive=True
+            )
+        except ValueError as exc:
+            item_errors.append(str(exc))
+            continue
+
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        seen_urls.add(url)
+        targets.append(ProductTarget(url=url, target_price=target_price, name=name))
+
+    if item_errors:
+        raise ValueError("; ".join(item_errors))
+    return targets
+
+
+def _load_products_from_sources(errors: list[str]) -> list[ProductTarget]:
+    """Resolve products from PRODUCTS_JSON -> products.json -> PRODUCT_URL/TARGET_PRICE."""
+    raw_products_json = os.environ.get("PRODUCTS_JSON", "").strip()
+    if raw_products_json:
+        try:
+            parsed_json = json.loads(raw_products_json)
+            return _parse_products_payload(parsed_json, "PRODUCTS_JSON")
+        except (json.JSONDecodeError, ValueError) as exc:
+            errors.append(f"PRODUCTS_JSON is invalid: {exc}")
+            return []
+
+    products_file = Path(os.environ.get("PRODUCTS_FILE", "products.json").strip() or "products.json")
+    if products_file.is_file():
+        try:
+            parsed_file = json.loads(products_file.read_text(encoding="utf-8"))
+            return _parse_products_payload(parsed_file, str(products_file))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            errors.append(f"{products_file} is invalid: {exc}")
+            return []
+
+    raw_url = os.environ.get("PRODUCT_URL", "").strip()
+    raw_target = os.environ.get("TARGET_PRICE", "").strip()
+    if not raw_url and not raw_target:
+        errors.append(
+            "Configure products via PRODUCTS_JSON, a products.json file, "
+            "or single-product PRODUCT_URL + TARGET_PRICE."
+        )
+        return []
+
+    single_errors: list[str] = []
+    url = ""
+    target_price = 0.0
+    try:
+        url = _validate_http_url("PRODUCT_URL", raw_url)
+    except ValueError as exc:
+        single_errors.append(str(exc))
+
+    try:
+        target_price = _parse_float("TARGET_PRICE", raw_target, strictly_positive=True)
+    except ValueError as exc:
+        single_errors.append(str(exc))
+
+    if single_errors:
+        errors.extend(single_errors)
+        return []
+
+    return [ProductTarget(url=url, target_price=target_price)]
+
+
 def load_config() -> Config:
-    """Validate and return runtime configuration from environment variables."""
+    """Validate and return runtime configuration from environment variables or products.json."""
     errors: list[str] = []
 
-    product_url = os.environ.get("PRODUCT_URL", "").strip()
-    if not product_url:
-        errors.append("PRODUCT_URL is required.")
-    else:
-        parsed = urlparse(product_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            errors.append(
-                f"PRODUCT_URL must be a valid http(s) URL, got '{product_url}'."
-            )
+    products = _load_products_from_sources(errors)
 
     ntfy_topic = os.environ.get("NTFY_TOPIC", "").strip().strip("/")
     if not ntfy_topic:
@@ -245,14 +358,6 @@ def load_config() -> Config:
         errors.append(
             "NTFY_TOPIC must be only the secret topic name (not a full URL or whitespace)."
         )
-
-    target_price = 0.0
-    try:
-        target_price = _parse_float(
-            "TARGET_PRICE", os.environ.get("TARGET_PRICE"), strictly_positive=True
-        )
-    except ValueError as exc:
-        errors.append(str(exc))
 
     latitude = 0.0
     try:
@@ -290,8 +395,7 @@ def load_config() -> Config:
         raise ConfigError("Invalid configuration:\n  - " + "\n  - ".join(errors))
 
     return Config(
-        product_url=product_url,
-        target_price=target_price,
+        products=tuple(products),
         ntfy_topic=ntfy_topic,
         latitude=latitude,
         longitude=longitude,
@@ -332,7 +436,6 @@ def extract_product_id_from_url(product_url: str) -> str | None:
     if not segments:
         return None
     last_segment = segments[-1]
-    # Swiggy URLs often end with `/item/<ID>` or `/p/<slug>-<ID>`.
     if len(segments) >= 2 and segments[-2] == "item":
         return last_segment
     if "-" in last_segment:
@@ -359,7 +462,6 @@ def parse_money_value(value: Any, *, key_name: str = "") -> float | None:
             except ValueError:
                 return None
     elif isinstance(value, dict):
-        # Handle protobuf/gRPC Money objects: {"units": "120", "nanos": 500000000}
         if "units" in value:
             try:
                 units = float(value.get("units") or 0)
@@ -415,9 +517,7 @@ def _extract_node_price(node: dict[str, Any]) -> float | None:
         if key not in node:
             continue
         val = node[key]
-        # Avoid treating a boolean or list as a price.
         if isinstance(val, dict):
-            # If `price` is a nested price breakdown dict, prioritize offer/selling inside it.
             for sub_key in JSON_PRICE_KEYS:
                 if sub_key in val:
                     sub_price = parse_money_value(val[sub_key], key_name=sub_key)
@@ -466,7 +566,6 @@ def extract_price_from_json(
         name = _extract_node_name(obj) or inherited_name
 
         if price is not None or stock is False:
-            # Score higher for direct ID match, then descendant of a matched product.
             if node_direct_match:
                 score = 3
             elif node_matched:
@@ -502,7 +601,6 @@ def extract_price_from_json(
     if not matched_results:
         return None
 
-    # Prefer highest score, then explicit price presence, then in-stock status.
     matched_results.sort(
         key=lambda item: (item[0], item[1].price is not None, item[1].in_stock),
         reverse=True,
@@ -547,8 +645,6 @@ def detect_out_of_stock(
     body_text: str, action_texts: list[str] | None = None
 ) -> bool:
     """Detect whether the primary product area shows out-of-stock/unavailable markers."""
-    # Check primary action buttons first, and limit body scan to top hero area
-    # to avoid false positives from "Similar Products" carousels below.
     snippets = [body_text[:1500]]
     if action_texts:
         snippets.extend(action_texts[:10])
@@ -556,17 +652,20 @@ def detect_out_of_stock(
     return any(phrase in combined for phrase in OOS_PHRASES)
 
 
-def _apply_stealth(context: Any, page: Any) -> None:
-    """Apply playwright-stealth v2 (with v1 fallback if an older package is installed)."""
+def _apply_context_stealth(context: Any) -> bool:
+    """Apply playwright-stealth v2 at context level. Returns True if applied."""
     try:
         from playwright_stealth import Stealth
 
         stealth = Stealth(navigator_languages_override=("en-IN", "en"))
         stealth.apply_stealth_sync(context)
-        return
+        return True
     except ImportError:
-        pass
+        return False
 
+
+def _apply_page_stealth_fallback(page: Any) -> None:
+    """Apply legacy playwright-stealth v1 at page level if v2 was unavailable."""
     try:
         from playwright_stealth import stealth_sync
 
@@ -577,18 +676,37 @@ def _apply_stealth(context: Any, page: Any) -> None:
         )
 
 
-def _save_failure_screenshot(page: Any, screenshot_path: Path) -> None:
+def _save_failure_screenshot(page: Any, screenshot_paths: list[Path]) -> None:
+    if not screenshot_paths:
+        return
+    primary = screenshot_paths[0]
     try:
-        screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-        page.screenshot(path=str(screenshot_path), full_page=True)
-        logger.info("Saved debug screenshot to %s", screenshot_path)
+        primary.parent.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(primary), full_page=True)
+        raw_bytes = primary.read_bytes()
+        for extra_path in screenshot_paths[1:]:
+            extra_path.parent.mkdir(parents=True, exist_ok=True)
+            extra_path.write_bytes(raw_bytes)
+        logger.info("Saved debug screenshot to %s", primary)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to capture debug screenshot: %s", exc)
 
 
+def _extract_dom_product_name(page: Any) -> str | None:
+    for selector in ('h1', '[data-testid="item-name"]', '[data-testid*="product-name"]'):
+        try:
+            loc = page.locator(selector).first
+            if loc.count() > 0 and loc.is_visible():
+                text = loc.inner_text(timeout=1500).strip()
+                if text:
+                    return text
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
 def _extract_price_from_dom(page: Any) -> PriceResult | None:
     """Fallback extraction from settled DOM using CSS selectors then INR regex."""
-    # 1. Try curated CSS selectors while ignoring strikethrough MRP elements.
     for selector in PRICE_SELECTORS:
         try:
             locator = page.locator(selector)
@@ -608,17 +726,15 @@ def _extract_price_from_dom(page: Any) -> PriceResult | None:
                     continue
                 price = parse_inr_price(el.inner_text(timeout=2000))
                 if price is not None:
-                    title = _extract_dom_product_name(page)
                     return PriceResult(
                         price=price,
                         in_stock=True,
                         source=f"dom_selector:{selector}",
-                        product_name=title,
+                        product_name=_extract_dom_product_name(page),
                     )
         except Exception:  # noqa: BLE001
             continue
 
-    # 2. Regex fallback on visible non-strikethrough text in <main> (or body).
     try:
         non_strike_text: str = page.evaluate(
             """() => {
@@ -629,7 +745,6 @@ def _extract_price_from_dom(page: Any) -> PriceResult | None:
                 return clone.innerText || '';
             }"""
         )
-        # Focus on the top portion of the product detail page before recommendations.
         for line in non_strike_text.splitlines()[:60]:
             price = parse_inr_price(line)
             if price is not None:
@@ -645,27 +760,134 @@ def _extract_price_from_dom(page: Any) -> PriceResult | None:
     return None
 
 
-def _extract_dom_product_name(page: Any) -> str | None:
-    for selector in ('h1', '[data-testid="item-name"]', '[data-testid*="product-name"]'):
-        try:
-            loc = page.locator(selector).first
-            if loc.count() > 0 and loc.is_visible():
-                text = loc.inner_text(timeout=1500).strip()
-                if text:
-                    return text
-        except Exception:  # noqa: BLE001
-            continue
-    return None
-
-
-def scrape_product_price(config: Config) -> PriceResult:
-    """Launch headless Chromium, capture Swiggy Instamart price, and handle edge cases."""
+def _scrape_single_page(
+    context: Any,
+    product: ProductTarget,
+    *,
+    use_page_stealth: bool,
+    screenshot_paths: list[Path],
+) -> PriceResult:
+    """Open a fresh page in the shared browser context and extract one product's price."""
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-    from playwright.sync_api import sync_playwright
 
-    target_product_id = extract_product_id_from_url(config.product_url)
+    target_product_id = extract_product_id_from_url(product.url)
     network_candidates: list[PriceResult] = []
     main_status: int | None = None
+
+    page = context.new_page()
+    if use_page_stealth:
+        _apply_page_stealth_fallback(page)
+
+    def handle_response(response: Any) -> None:
+        try:
+            if response.status != 200:
+                return
+            content_type = response.headers.get("content-type", "").lower()
+            if "application/json" not in content_type:
+                return
+            url_lower = response.url.lower()
+            if "swiggy" not in url_lower and "instamart" not in url_lower:
+                return
+            payload = response.json()
+            extracted = extract_price_from_json(payload, target_product_id)
+            if extracted is not None:
+                network_candidates.append(extracted)
+        except Exception:  # noqa: BLE001
+            return
+
+    page.on("response", handle_response)
+
+    try:
+        logger.info("Checking %s", product.name or product.url)
+        response = page.goto(product.url, wait_until="domcontentloaded", timeout=45000)
+        if response is not None:
+            main_status = response.status
+
+        try:
+            page.wait_for_load_state("networkidle", timeout=15000)
+        except PlaywrightTimeoutError:
+            logger.debug("Network did not go fully idle within 15s; continuing.")
+        page.wait_for_timeout(1500)
+
+        title = page.title()
+        body_text = page.inner_text("body") if page.locator("body").count() > 0 else ""
+        html_content = page.content()
+
+        block_reason = detect_block_reason(main_status, title, body_text, html_content)
+        if block_reason:
+            _save_failure_screenshot(page, screenshot_paths)
+            raise ScrapeError(f"Blocked while loading page: {block_reason}")
+
+        button_texts: list[str] = []
+        try:
+            button_texts = page.locator("main button").all_inner_texts()
+        except Exception:  # noqa: BLE001
+            pass
+
+        main_top_text = body_text
+        try:
+            if page.locator("main").count() > 0:
+                main_top_text = page.locator("main").first.inner_text(timeout=2000)
+        except Exception:  # noqa: BLE001
+            pass
+
+        dom_oos = detect_out_of_stock(main_top_text, button_texts)
+        button_oos = detect_out_of_stock("", button_texts)
+
+        if network_candidates:
+            network_candidates.sort(
+                key=lambda r: (r.price is not None, r.in_stock),
+                reverse=True,
+            )
+            best_network = network_candidates[0]
+            if button_oos:
+                best_network.in_stock = False
+            logger.info(
+                "Extracted from network JSON (price=%s, in_stock=%s, name=%s)",
+                best_network.price,
+                best_network.in_stock,
+                best_network.product_name,
+            )
+            return best_network
+
+        if dom_oos:
+            return PriceResult(
+                price=None,
+                in_stock=False,
+                source="dom_oos",
+                product_name=_extract_dom_product_name(page),
+            )
+
+        dom_result = _extract_price_from_dom(page)
+        if dom_result is not None:
+            logger.info(
+                "Extracted via %s (price=%s, name=%s)",
+                dom_result.source,
+                dom_result.price,
+                dom_result.product_name,
+            )
+            return dom_result
+
+        _save_failure_screenshot(page, screenshot_paths)
+        raise ScrapeError("Unable to extract product price from network JSON or DOM.")
+
+    except PlaywrightTimeoutError as exc:
+        _save_failure_screenshot(page, screenshot_paths)
+        raise ScrapeError(f"Timed out loading product page: {exc}") from exc
+    except ScrapeError:
+        raise
+    except Exception as exc:
+        _save_failure_screenshot(page, screenshot_paths)
+        raise ScrapeError(f"Unexpected scraping error: {exc}") from exc
+    finally:
+        page.close()
+
+
+def scrape_products(config: Config) -> list[tuple[ProductTarget, PriceResult | ScrapeError]]:
+    """Launch headless Chromium once and scrape every configured Swiggy Instamart URL."""
+    from playwright.sync_api import sync_playwright
+
+    outcomes: list[tuple[ProductTarget, PriceResult | ScrapeError]] = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -689,123 +911,34 @@ def scrape_product_price(config: Config) -> PriceResult:
             permissions=["geolocation"],
             extra_http_headers={"Accept-Language": "en-IN,en;q=0.9"},
         )
-        page = context.new_page()
-        _apply_stealth(context, page)
-
-        def handle_response(response: Any) -> None:
-            try:
-                if response.status != 200:
-                    return
-                content_type = response.headers.get("content-type", "").lower()
-                if "application/json" not in content_type:
-                    return
-                url_lower = response.url.lower()
-                if "swiggy" not in url_lower and "instamart" not in url_lower:
-                    return
-                payload = response.json()
-                extracted = extract_price_from_json(payload, target_product_id)
-                if extracted is not None:
-                    network_candidates.append(extracted)
-            except Exception:  # noqa: BLE001
-                return
-
-        page.on("response", handle_response)
+        context_stealth_ok = _apply_context_stealth(context)
 
         try:
-            logger.info("Navigating to %s", config.product_url)
-            response = page.goto(
-                config.product_url, wait_until="domcontentloaded", timeout=45000
-            )
-            if response is not None:
-                main_status = response.status
+            total = len(config.products)
+            for idx, product in enumerate(config.products, start=1):
+                screenshot_paths = [config.debug_dir / "failure.png"]
+                if total > 1:
+                    screenshot_paths.insert(0, config.debug_dir / f"failure_{idx}.png")
 
-            # Wait briefly for client-side API responses and React hydration to settle.
-            try:
-                page.wait_for_load_state("networkidle", timeout=15000)
-            except PlaywrightTimeoutError:
-                logger.debug("Network did not go fully idle within 15s; continuing.")
-            page.wait_for_timeout(1500)
+                try:
+                    result = _scrape_single_page(
+                        context,
+                        product,
+                        use_page_stealth=not context_stealth_ok,
+                        screenshot_paths=screenshot_paths,
+                    )
+                    outcomes.append((product, result))
+                except ScrapeError as exc:
+                    outcomes.append((product, exc))
 
-            title = page.title()
-            body_text = page.inner_text("body") if page.locator("body").count() > 0 else ""
-            html_content = page.content()
-
-            block_reason = detect_block_reason(main_status, title, body_text, html_content)
-            if block_reason:
-                _save_failure_screenshot(page, config.debug_screenshot_path)
-                raise ScrapeError(f"Blocked while loading page: {block_reason}")
-
-            # Inspect primary action button labels for explicit out-of-stock states.
-            button_texts: list[str] = []
-            try:
-                button_texts = page.locator("main button").all_inner_texts()
-            except Exception:  # noqa: BLE001
-                pass
-
-            main_top_text = body_text
-            try:
-                if page.locator("main").count() > 0:
-                    main_top_text = page.locator("main").first.inner_text(timeout=2000)
-            except Exception:  # noqa: BLE001
-                pass
-
-            dom_oos = detect_out_of_stock(main_top_text, button_texts)
-            button_oos = detect_out_of_stock("", button_texts)
-
-            # 1. Primary: Network JSON responses
-            if network_candidates:
-                # Prefer candidates that have a concrete price (or explicit OOS).
-                network_candidates.sort(
-                    key=lambda r: (r.price is not None, r.in_stock),
-                    reverse=True,
-                )
-                best_network = network_candidates[0]
-                if button_oos:
-                    best_network.in_stock = False
-                logger.info(
-                    "Extracted from network JSON (price=%s, in_stock=%s, name=%s)",
-                    best_network.price,
-                    best_network.in_stock,
-                    best_network.product_name,
-                )
-                return best_network
-
-            # 2. Check DOM out-of-stock before failing on missing price
-            if dom_oos:
-                return PriceResult(
-                    price=None,
-                    in_stock=False,
-                    source="dom_oos",
-                    product_name=_extract_dom_product_name(page),
-                )
-
-            # 3. Fallback: DOM selectors / INR regex
-            dom_result = _extract_price_from_dom(page)
-            if dom_result is not None:
-                logger.info(
-                    "Extracted via %s (price=%s, name=%s)",
-                    dom_result.source,
-                    dom_result.price,
-                    dom_result.product_name,
-                )
-                return dom_result
-
-            _save_failure_screenshot(page, config.debug_screenshot_path)
-            raise ScrapeError(
-                "Unable to extract product price from network JSON or DOM."
-            )
-
-        except PlaywrightTimeoutError as exc:
-            _save_failure_screenshot(page, config.debug_screenshot_path)
-            raise ScrapeError(f"Timed out loading product page: {exc}") from exc
-        except ScrapeError:
-            raise
-        except Exception as exc:
-            _save_failure_screenshot(page, config.debug_screenshot_path)
-            raise ScrapeError(f"Unexpected scraping error: {exc}") from exc
+                if idx < total:
+                    # Brief jitter between products avoids bursty request patterns.
+                    time.sleep(random.uniform(1.2, 2.4))
         finally:
             context.close()
             browser.close()
+
+    return outcomes
 
 
 # ---------------------------------------------------------------------------
@@ -813,22 +946,43 @@ def scrape_product_price(config: Config) -> PriceResult:
 # ---------------------------------------------------------------------------
 
 
-def load_state(state_file: Path) -> dict[str, Any]:
-    """Load persisted deduplication state from JSON, returning defaults if absent."""
+def load_state(state_file: Path, *, legacy_url: str | None = None) -> dict[str, Any]:
+    """Load persisted multi-product deduplication state, migrating legacy v1 schema if needed."""
     default_state: dict[str, Any] = {
-        "last_notified_price": None,
-        "last_checked_price": None,
-        "last_checked_at": None,
         "consecutive_errors": 0,
+        "products": {},
     }
     if not state_file.is_file():
         return default_state
+
     try:
         data = json.loads(state_file.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return default_state
-        return {**default_state, **data}
-    except (OSError, json.JSONDecodeError) as exc:
+
+        # Migrate old single-product schema cleanly.
+        if "products" not in data:
+            migrated_products: dict[str, Any] = {}
+            if legacy_url and (
+                data.get("last_notified_price") is not None
+                or data.get("last_checked_price") is not None
+            ):
+                migrated_products[legacy_url] = {
+                    "last_notified_price": data.get("last_notified_price"),
+                    "last_checked_price": data.get("last_checked_price"),
+                    "last_checked_at": data.get("last_checked_at"),
+                }
+            return {
+                "consecutive_errors": int(data.get("consecutive_errors") or 0),
+                "products": migrated_products,
+            }
+
+        products = data.get("products")
+        return {
+            "consecutive_errors": int(data.get("consecutive_errors") or 0),
+            "products": products if isinstance(products, dict) else {},
+        }
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         logger.warning("Could not read state file %s (%s); starting fresh.", state_file, exc)
         return default_state
 
@@ -875,6 +1029,20 @@ def evaluate_alert(
     )
 
 
+def _latin1_header_safe(text: str) -> str:
+    """Strip or normalize characters outside Latin-1 so HTTP headers never raise."""
+    normalized = (
+        text.replace("₹", "INR ")
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+    )
+    return normalized.encode("latin-1", errors="ignore").decode("latin-1").strip()
+
+
 def send_ntfy_notification(
     topic: str,
     *,
@@ -888,7 +1056,7 @@ def send_ntfy_notification(
     url = f"https://ntfy.sh/{quote(topic, safe='')}"
     headers = {
         # HTTP header values must remain Latin-1 safe; keep ₹ in UTF-8 body only.
-        "Title": title,
+        "Title": _latin1_header_safe(title),
         "Priority": priority,
         "Tags": tags,
         "Click": click_url,
@@ -902,42 +1070,44 @@ def send_ntfy_notification(
     response.raise_for_status()
 
 
-def send_price_drop_alert(config: Config, result: PriceResult) -> None:
+def send_price_drop_alert(
+    config: Config, product: ProductTarget, result: PriceResult
+) -> None:
     """Notify user of a Swiggy Instamart price drop via ntfy.sh."""
     assert result.price is not None
     price_str = format_inr(result.price)
-    target_str = format_inr(config.target_price)
-    item_label = result.product_name or "Swiggy Instamart Product"
+    target_str = format_inr(product.target_price)
+    item_label = product.name or result.product_name or "Swiggy Instamart Product"
     body_lines = [
         f"{item_label} is now ₹{price_str} (target: ₹{target_str}).",
-        f"Tap to open: {config.product_url}",
+        f"Tap to open: {product.url}",
     ]
     send_ntfy_notification(
         config.ntfy_topic,
-        title=f"Swiggy Instamart Price Drop: INR {price_str}",
+        title=f"Price Drop: INR {price_str} - {item_label[:60]}",
         message="\n".join(body_lines),
         priority="high",
         tags="shopping_cart",
-        click_url=config.product_url,
+        click_url=product.url,
     )
-    logger.info("Sent ntfy.sh price alert for ₹%s.", price_str)
+    logger.info("Sent ntfy.sh price alert for %s (₹%s).", item_label, price_str)
 
 
 def send_error_alert(
-    config: Config, error_message: str, consecutive_errors: int
+    config: Config, error_summary: str, consecutive_errors: int
 ) -> None:
     """Notify user when repeated scraping failures occur (if NOTIFY_ON_ERROR=true)."""
     send_ntfy_notification(
         config.ntfy_topic,
-        title=f"Swiggy Tracker Error ({consecutive_errors}x consecutive failures)",
+        title=f"Swiggy Tracker Error ({consecutive_errors}x consecutive runs)",
         message=(
-            f"Swiggy Instamart price check failed {consecutive_errors} times in a row.\n"
-            f"Latest error: {error_message}\n"
-            "Check GitHub Actions artifacts (debug/failure.png) for details."
+            f"Swiggy Instamart price check failed {consecutive_errors} runs in a row.\n"
+            f"Errors:\n{error_summary}\n"
+            "Check GitHub Actions artifacts (debug/) for failure screenshots."
         ),
         priority="default",
         tags="warning",
-        click_url=config.product_url,
+        click_url=config.products[0].url,
     )
     logger.info("Sent ntfy.sh failure notification.")
 
@@ -951,61 +1121,73 @@ def main() -> int:
         logger.error("%s", exc)
         return 1
 
-    state = load_state(config.state_file)
+    legacy_url = config.products[0].url if len(config.products) == 1 else None
+    state = load_state(config.state_file, legacy_url=legacy_url)
+    product_states: dict[str, Any] = state["products"]
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    try:
-        result = scrape_product_price(config)
-    except ScrapeError as exc:
-        logger.error("Scrape failed: %s", exc)
+    outcomes = scrape_products(config)
+    failure_messages: list[str] = []
+
+    for product, outcome in outcomes:
+        label = product.name or product.url
+        if isinstance(outcome, ScrapeError):
+            msg = f"{label}: {outcome}"
+            logger.error("Scrape failed for %s", msg)
+            failure_messages.append(msg)
+            continue
+
+        entry = dict(product_states.get(product.url) or {})
+        entry["last_checked_at"] = now_iso
+
+        if not outcome.in_stock:
+            logger.info(
+                "Out of stock / unavailable (%s). Skipping alert.",
+                product.name or outcome.product_name or product.url,
+            )
+            product_states[product.url] = entry
+            continue
+
+        if outcome.price is None:
+            msg = f"{label}: returned in-stock status without a valid price."
+            logger.error("%s", msg)
+            failure_messages.append(msg)
+            continue
+
+        last_notified = entry.get("last_notified_price")
+        last_notified_float = float(last_notified) if last_notified is not None else None
+        should_notify, next_notified_price, reason = evaluate_alert(
+            outcome.price, product.target_price, last_notified_float
+        )
+        logger.info("[%s] %s", label, reason)
+
+        entry["last_checked_price"] = outcome.price
+        if should_notify:
+            try:
+                send_price_drop_alert(config, product, outcome)
+                entry["last_notified_price"] = next_notified_price
+            except requests.RequestException as exc:
+                msg = f"{label}: failed to send ntfy.sh alert ({exc})"
+                logger.error("%s", msg)
+                failure_messages.append(msg)
+        else:
+            entry["last_notified_price"] = next_notified_price
+
+        product_states[product.url] = entry
+
+    if failure_messages:
         consecutive_errors = int(state.get("consecutive_errors") or 0) + 1
         state["consecutive_errors"] = consecutive_errors
-        state["last_checked_at"] = now_iso
         save_state(config.state_file, state)
 
         if config.notify_on_error and consecutive_errors >= config.error_notify_threshold:
             try:
-                send_error_alert(config, str(exc), consecutive_errors)
+                send_error_alert(config, "\n".join(failure_messages), consecutive_errors)
             except Exception as notify_exc:  # noqa: BLE001
                 logger.warning("Failed to send error alert: %s", notify_exc)
         return 1
 
-    # Reset consecutive error counter once the page was fetched cleanly.
     state["consecutive_errors"] = 0
-    state["last_checked_at"] = now_iso
-
-    if not result.in_stock:
-        logger.info(
-            "Product is currently out of stock / unavailable (%s). Exiting with code 0.",
-            result.product_name or config.product_url,
-        )
-        save_state(config.state_file, state)
-        return 0
-
-    if result.price is None:
-        logger.error("Scrape returned in-stock status without a valid price.")
-        return 1
-
-    last_notified = state.get("last_notified_price")
-    last_notified_float = float(last_notified) if last_notified is not None else None
-    should_notify, next_notified_price, reason = evaluate_alert(
-        result.price, config.target_price, last_notified_float
-    )
-    logger.info(reason)
-
-    state["last_checked_price"] = result.price
-
-    if should_notify:
-        try:
-            send_price_drop_alert(config, result)
-        except requests.RequestException as exc:
-            logger.error("Failed to send ntfy.sh price alert: %s", exc)
-            save_state(config.state_file, state)
-            return 1
-        state["last_notified_price"] = next_notified_price
-    else:
-        state["last_notified_price"] = next_notified_price
-
     save_state(config.state_file, state)
     return 0
 
