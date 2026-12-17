@@ -2,8 +2,11 @@ name: Swiggy Instamart Price Tracker
 
 on:
   schedule:
-    # Runs at minute 0 of every hour (UTC). Note: GitHub may delay cron runs slightly during peak load.
-    - cron: "0 * * * *"
+    # Runs every 30 minutes from 07:00 AM to 11:00 PM IST (UTC+05:30).
+    # 01:30-17:30 UTC -> 07:00, 08:00, ..., 23:00 IST
+    # 02:00-17:00 UTC -> 07:30, 08:30, ..., 22:30 IST
+    - cron: "30 1-17 * * *"
+    - cron: "0 2-17 * * *"
   workflow_dispatch:
 
 permissions:

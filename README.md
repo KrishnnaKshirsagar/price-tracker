@@ -19,7 +19,7 @@ Automated hourly multi-product price tracker for Swiggy Instamart powered by **P
 
 Create/keep this repository as **Private** on GitHub:
 - **Privacy**: Protects your `products.json`, workflow logs, and debug screenshots.
-- **Uninterrupted cron schedule**: GitHub automatically disables scheduled workflows on **public** repositories after 60 days without repository commits; **private** repositories are exempt from this auto-disable rule. *(Note: GitHub Free accounts include 2,000 Actions minutes/month for private repositories—checking ~5-10 products hourly takes ~1-2 minutes/hour.)*
+- **Uninterrupted cron schedule**: GitHub automatically disables scheduled workflows on **public** repositories after 60 days without repository commits; **private** repositories are exempt from this auto-disable rule. *(Note: GitHub Free accounts include 2,000 Actions minutes/month for private repositories—running every 30 minutes from 7:00 AM to 11:00 PM IST is 33 runs/day, or ~990 runs/month.)*
 
 ---
 
@@ -107,5 +107,5 @@ If `check_price.py` fails to find a price, inspect `debug/failure.png` and updat
 2. Open the **Actions** tab -> **Swiggy Instamart Price Tracker**.
 3. Click **Run workflow** (`workflow_dispatch`) -> **Run workflow**.
 4. Inspect the run logs:
-   - On success, `state/last_price.json` is cached for future hourly runs (`0 * * * *`).
+   - On success, `state/last_price.json` is cached for future scheduled runs (every 30 minutes from 7:00 AM to 11:00 PM IST).
    - On failure, download the **`debug-failure-screenshots`** artifact from the workflow summary to inspect `debug/`.
