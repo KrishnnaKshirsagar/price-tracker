@@ -107,5 +107,5 @@ If `check_price.py` fails to find a price, inspect `debug/failure.png` and updat
 2. Open the **Actions** tab -> **Swiggy Instamart Price Tracker**.
 3. Click **Run workflow** (`workflow_dispatch`) -> **Run workflow**.
 4. Inspect the run logs:
-   - On success, `state/last_price.json` is cached for future scheduled runs (every 30 minutes from 7:00 AM to 11:00 PM IST).
+   - On success, `state/last_price.json` is cached for future scheduled runs (every 30 minutes at `:07` and `:37` IST from 7:07 AM to 11:07 PM IST; off-peak minutes reduce GitHub Actions cron delays).
    - On failure, download the **`debug-failure-screenshots`** artifact from the workflow summary to inspect `debug/`.
